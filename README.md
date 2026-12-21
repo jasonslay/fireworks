@@ -163,9 +163,13 @@ zipping.
 | Left click / tap | Launch a shell at that point, or a mine if you hit the ground |
 | Space | Finale salvo (8 shells at once) |
 | A | Toggle automatic launching (on by default) |
+| M | Mute / unmute sound |
 | F | Toggle FPS overlay (top-left corner) |
 | F11 | Toggle borderless fullscreen |
 | Esc | Quit |
+
+On the web build, sound starts after the first click, tap, or key press
+(browsers block autoplay until then).
 
 The window is freely resizable. The scene uses a fixed 1280×800 virtual view
 that scales uniformly to fit; taller or wider screens reveal extra sky and
@@ -187,6 +191,9 @@ horizon rather than stretching the composition.
   spinner (a tourbillion that corkscrews up in a spiral of sparks and often
   sprays at the top).
 - **Physics** – gravity, per-star aerodynamic drag, and a slowly wandering wind.
+- **Sound** – a mortar thump on launch, a break boom delayed by distance, crackle
+  on bees and strobes, and a sustained hiss while a mine sprays. Press **M** to mute.
+- **Smoke** – each break leaves a drifting cloud that later bursts relight.
 - **HDR + bloom** – particles render at HDR intensities through a soft radial
   texture and a bloom pass, so bright stars genuinely glow.
 - **Night sky** – twinkling stars, a cratered moon, occasional faint satellite
