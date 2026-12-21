@@ -15,6 +15,13 @@
 //! - HDR rendering + bloom provides the glow; particles use a soft radial
 //!   texture so there are no hard sprite edges.
 //! - Physics: gravity, per-star aerodynamic drag, and a slowly wandering wind.
+//! - Sound: mortar thump, a break boom delayed by distance, crackle on bees
+//!   and strobes, and a sustained hiss while a mine sprays.
+//! - Smoke: each break leaves a drifting cloud that later bursts relight.
+
+mod audio;
+
+use audio::{AudioUnlock, BreakSound, SoundCue, SoundMuted};
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -72,10 +79,21 @@ fn main() {
 
     let screenshot = screenshot_path();
     let frame_dir = frame_dir();
-    let mode = if screenshot.is_some() || frame_dir.is_some() {
+    let capturing = screenshot.is_some() || frame_dir.is_some();
+    let mode = if capturing {
         WindowMode::Windowed
     } else {
         window_mode()
+    };
+    let mute_audio = capturing || {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            screensaver_mode()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     };
 
     let mut app = App::new();
@@ -101,13 +119,30 @@ fn main() {
         .insert_resource(ParticleBudget::default())
         .insert_resource(FpsOverlay::default())
         .insert_resource(PointerGuard::default())
-        .add_systems(Startup, (init_scene_root, setup, setup_fps_hud, apply_scene).chain())
+        .insert_resource(SoundMuted(mute_audio))
+        .insert_resource(AudioUnlock {
+            // Browsers block audio until a gesture; native playback can start immediately.
+            ready: cfg!(not(target_arch = "wasm32")) && !mute_audio,
+        })
+        .add_systems(
+            Startup,
+            (
+                init_scene_root,
+                setup,
+                setup_fps_hud,
+                audio::setup_audio,
+                apply_scene,
+            )
+                .chain(),
+        )
         .add_systems(PostStartup, sync_native_view)
         .add_systems(
             Update,
             (
                 sync_native_view,
                 handle_input,
+                audio::unlock_audio,
+                audio::toggle_mute,
                 auto_launch,
                 update_wind,
                 update_shells,
@@ -115,8 +150,12 @@ fn main() {
                 update_sparks,
                 update_trails,
                 update_flashes,
+                update_smoke,
+                audio::play_cues,
+                audio::play_pending,
                 update_fps_hud,
                 twinkle_stars,
+                light_smoke,
                 light_foreground_hills,
                 spawn_satellites,
                 update_satellites,
@@ -580,6 +619,7 @@ struct ParticleBudget {
     sparks: u32,
     trails: u32,
     flashes: u32,
+    smoke: u32,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -593,6 +633,11 @@ const MAX_TRAILS: u32 = 900;
 const MAX_TRAILS: u32 = 1_400;
 
 const MAX_FLASHES: u32 = 24;
+
+#[cfg(target_arch = "wasm32")]
+const MAX_SMOKE: u32 = 180;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SMOKE: u32 = 320;
 
 impl ParticleBudget {
     fn load(&self) -> f32 {
@@ -620,6 +665,10 @@ impl ParticleBudget {
 
     fn can_spawn_flash(&self) -> bool {
         self.flashes < MAX_FLASHES
+    }
+
+    fn can_spawn_smoke(&self) -> bool {
+        self.smoke < MAX_SMOKE
     }
 }
 
@@ -758,6 +807,16 @@ struct Satellite {
     vel: Vec2,
     base: f32,
     phase: f32,
+}
+
+/// Soft lingering puff left after a break; drifts with the wind and picks
+/// up color from nearby burst lights.
+#[derive(Component)]
+struct Smoke {
+    vel: Vec2,
+    life: f32,
+    max_life: f32,
+    tint: Vec3,
 }
 
 /// Invisible light source left behind by a burst; used to relight the
@@ -1126,10 +1185,10 @@ fn setup(
 
     if native.0 {
         info!(
-            "Controls: tap/click sky = shell, tap ground = mine, two-finger tap or Space = finale, A = toggle auto-launch, F = FPS overlay, Esc = quit"
+            "Controls: tap/click sky = shell, tap ground = mine, two-finger tap or Space = finale, A = toggle auto-launch, M = mute, F = FPS overlay, Esc = quit"
         );
     } else {
-        info!("Controls: tap/click sky = shell, tap ground = mine, two-finger tap or Space = finale, A = toggle auto-launch, F = FPS overlay, F11 = fullscreen, Esc = quit");
+        info!("Controls: tap/click sky = shell, tap ground = mine, two-finger tap or Space = finale, A = toggle auto-launch, M = mute, F = FPS overlay, F11 = fullscreen, Esc = quit");
     }
     #[cfg(target_arch = "wasm32")]
     if native.0 {
@@ -1632,6 +1691,7 @@ fn launch_shell(
     }
 
     let (v0, t_apex) = speed_for_apex(GROUND_Y, apex_y, SHELL_DRAG, 1.0);
+    commands.spawn(SoundCue::Launch { x: launch_x });
     spawn_in_scene(
         commands,
         scene,
@@ -1994,6 +2054,34 @@ fn spawn_burst(
     // Bees are a slightly fuller pop, then the swarm spills out.
     let is_fish = kind == BurstKind::FlyingFish;
     let is_bees = kind == BurstKind::Bees;
+    let break_sound = if is_fish {
+        BreakSound::Quiet
+    } else if is_bees || kind == BurstKind::Strobe {
+        BreakSound::Crackle
+    } else {
+        BreakSound::Aerial
+    };
+    commands.spawn(SoundCue::Break {
+        pos,
+        kind: break_sound,
+    });
+    let smoke_count = match kind {
+        BurstKind::Willow => rng.gen_range(16..22),
+        BurstKind::FlyingFish | BurstKind::Bees => rng.gen_range(7..11),
+        BurstKind::Palm => rng.gen_range(10..15),
+        _ => rng.gen_range(12..18),
+    };
+    spawn_smoke_cloud(
+        budget,
+        commands,
+        scene,
+        tex,
+        rng,
+        pos,
+        pal.0,
+        smoke_count,
+        if kind == BurstKind::Willow { 1.25 } else { 1.0 },
+    );
     let flash_color = pal.0 * 0.4 + Vec3::splat(0.6);
     spawn_flash(
         budget,
@@ -2412,6 +2500,7 @@ fn spawn_comet(
     const APEX_AGE: f32 = 0.66;
 
     if origin.y <= GROUND_Y + 40.0 {
+        commands.spawn(SoundCue::Launch { x: origin.x });
         spawn_flash(
             budget,
             commands,
@@ -2438,6 +2527,9 @@ fn spawn_comet(
         },
         ),
     );
+    commands.spawn(SoundCue::Climb {
+        duration: light_life,
+    });
 
     for _ in 0..n {
         let color = match rng.gen_range(0..10) {
@@ -2525,6 +2617,7 @@ fn spawn_spinner(
     const APEX_AGE: f32 = 0.66;
 
     if origin.y <= GROUND_Y + 40.0 {
+        commands.spawn(SoundCue::Launch { x: origin.x });
         spawn_flash(
             budget,
             commands,
@@ -2551,6 +2644,9 @@ fn spawn_spinner(
         },
         ),
     );
+    commands.spawn(SoundCue::Climb {
+        duration: light_life,
+    });
 
     for i in 0..n {
         let color = match rng.gen_range(0..10) {
@@ -2631,6 +2727,7 @@ fn spawn_mine_spray(
     rng: &mut impl Rng,
     pos: Vec2,
 ) {
+    commands.spawn(SoundCue::Mine);
     let glow = pos + Vec2::new(0.0, 10.0);
     spawn_in_scene(
         commands,
@@ -2690,6 +2787,21 @@ fn update_mine_sprays(
         let glow = 24.0 * gate * pulse;
         sprite.color = Color::linear_rgba(glow, glow * 0.92, glow * 0.10, gate.max(0.08));
         tf.scale = Vec3::splat(0.75 + 0.35 * gate * pulse);
+
+        // A little soot hangs over the mortar while the mine is running.
+        if rng.gen_bool(((dt * 7.0 * gate).clamp(0.0, 0.45)) as f64) {
+            spawn_smoke_puff(
+                &mut budget,
+                &mut commands,
+                scene.as_deref(),
+                &tex.0,
+                tf.translation.truncate() + Vec2::new(rng.gen_range(-10.0..10.0), 8.0),
+                Vec2::new(rng.gen_range(-8.0..8.0), rng.gen_range(18.0..36.0)),
+                rng.gen_range(28.0..46.0),
+                rng.gen_range(1.6..2.6),
+                Vec3::new(0.18, 0.16, 0.12),
+            );
+        }
 
         let raw = (dt * 340.0 * gate).round() as u32;
         if raw == 0 {
@@ -2762,6 +2874,24 @@ fn update_sparks(
     for (entity, mut spark, mut tf, mut sprite) in &mut sparks {
         spark.life -= dt;
         if spark.life <= 0.0 || tf.translation.y < GROUND_Y {
+            let climb_star = spark.size >= 6.2 && spark.trail_interval > 0.0 && spark.trail_interval <= 0.016;
+            if spark.life <= 0.0 && climb_star && tf.translation.y > GROUND_Y + 40.0 {
+                spawn_smoke_cloud(
+                    &mut budget,
+                    &mut commands,
+                    scene.as_deref(),
+                    &tex.0,
+                    &mut rng,
+                    tf.translation.truncate(),
+                    spark.color,
+                    5,
+                    0.7,
+                );
+                commands.spawn(SoundCue::Break {
+                    pos: tf.translation.truncate(),
+                    kind: BreakSound::Quiet,
+                });
+            }
             budget.sparks = budget.sparks.saturating_sub(1);
             commands.entity(entity).despawn();
             continue;
@@ -3154,6 +3284,140 @@ fn update_trails(
         // Hold size during the fade-out — shrinking trail sprites shimmer when slow.
         let scale = if frac > 0.35 { 0.4 + 0.6 * frac } else { 0.61 };
         tf.scale = Vec3::splat(scale);
+    }
+}
+
+fn spawn_smoke_cloud(
+    budget: &mut ParticleBudget,
+    commands: &mut Commands,
+    scene: Option<&SceneRoot>,
+    tex: &Handle<Image>,
+    rng: &mut impl Rng,
+    pos: Vec2,
+    tint: Vec3,
+    count: u32,
+    life_mul: f32,
+) {
+    for _ in 0..count {
+        let offset = Vec2::new(rng.gen_range(-18.0..18.0), rng.gen_range(-12.0..16.0));
+        spawn_smoke_puff(
+            budget,
+            commands,
+            scene,
+            tex,
+            pos + offset,
+            Vec2::new(rng.gen_range(-16.0..16.0), rng.gen_range(8.0..28.0)),
+            rng.gen_range(46.0..86.0),
+            rng.gen_range(3.4..5.8) * life_mul,
+            Vec3::new(0.10, 0.10, 0.11).lerp(tint, 0.08),
+        );
+    }
+}
+
+fn spawn_smoke_puff(
+    budget: &mut ParticleBudget,
+    commands: &mut Commands,
+    scene: Option<&SceneRoot>,
+    tex: &Handle<Image>,
+    pos: Vec2,
+    vel: Vec2,
+    size: f32,
+    life: f32,
+    tint: Vec3,
+) -> bool {
+    if !budget.can_spawn_smoke() {
+        return false;
+    }
+    budget.smoke += 1;
+    spawn_in_scene(
+        commands,
+        scene,
+        (
+            Sprite {
+                image: tex.clone(),
+                color: Color::linear_rgba(tint.x, tint.y, tint.z, 0.0),
+                custom_size: Some(Vec2::splat(size)),
+                ..default()
+            },
+            Transform::from_xyz(pos.x, pos.y, 3.5),
+            Smoke {
+                vel,
+                life,
+                max_life: life,
+                tint,
+            },
+        ),
+    );
+    true
+}
+
+fn update_smoke(
+    mut commands: Commands,
+    time: Res<Time>,
+    wind: Res<Wind>,
+    mut budget: ResMut<ParticleBudget>,
+    mut smoke: Query<(Entity, &mut Smoke, &mut Transform, &mut Sprite)>,
+) {
+    let dt = time.delta_secs();
+    for (entity, mut puff, mut tf, mut sprite) in &mut smoke {
+        puff.life -= dt;
+        if puff.life <= 0.0 {
+            budget.smoke = budget.smoke.saturating_sub(1);
+            commands.entity(entity).despawn();
+            continue;
+        }
+        puff.vel *= (-0.35 * dt).exp();
+        puff.vel.x += wind.current * 0.55 * dt;
+        puff.vel.y += 6.0 * dt;
+        tf.translation.x += puff.vel.x * dt;
+        tf.translation.y += puff.vel.y * dt;
+
+        let age = 1.0 - puff.life / puff.max_life;
+        let fade_in = smoothstep(0.0, 0.12, age);
+        let fade_out = 1.0 - smoothstep(0.45, 1.0, age);
+        let alpha = 0.34 * fade_in * fade_out;
+        sprite.color = Color::linear_rgba(puff.tint.x, puff.tint.y, puff.tint.z, alpha);
+        let grow = 1.0 + age * 0.85;
+        tf.scale = Vec3::splat(grow);
+    }
+}
+
+fn light_smoke(
+    lights: Query<(&BurstLight, &Transform)>,
+    mut smoke: Query<(&Smoke, &Transform, &mut Sprite)>,
+) {
+    let sources: Vec<(Vec2, Vec3, f32)> = lights
+        .iter()
+        .map(|(light, tf)| {
+            let t = 1.0 - light.life / light.max_life.max(0.001);
+            let env = if light.sustain {
+                1.0
+            } else if t < 0.08 {
+                (t / 0.08) * 1.4
+            } else {
+                1.4 * (1.0 - (t - 0.08) / 0.92).powi(2)
+            };
+            (tf.translation.truncate(), light.color * env, env)
+        })
+        .collect();
+    if sources.is_empty() {
+        return;
+    }
+
+    const R2: f32 = 380.0 * 380.0;
+    for (puff, tf, mut sprite) in &mut smoke {
+        let mut lit = Vec3::ZERO;
+        let pos = tf.translation.truncate();
+        for (light_pos, color, _) in &sources {
+            let d2 = pos.distance_squared(*light_pos);
+            lit += *color * (R2 / (d2 + R2));
+        }
+        let age = 1.0 - puff.life / puff.max_life;
+        let fade_in = smoothstep(0.0, 0.12, age);
+        let fade_out = 1.0 - smoothstep(0.45, 1.0, age);
+        let alpha = 0.34 * fade_in * fade_out;
+        let rgb = puff.tint + lit * 0.22;
+        sprite.color = Color::linear_rgba(rgb.x, rgb.y, rgb.z, alpha);
     }
 }
 
