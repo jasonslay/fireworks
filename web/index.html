@@ -61,29 +61,97 @@
         text-align: center;
         line-height: 1.5;
       }
+
+      #progress-wrap {
+        width: min(18rem, 70vw);
+        height: 0.4rem;
+        border-radius: 999px;
+        background: #1a2233;
+        overflow: hidden;
+      }
+
+      #progress-bar {
+        width: 0%;
+        height: 100%;
+        background: #d8c48a;
+        transition: width 120ms linear;
+      }
     </style>
   </head>
   <body>
     <canvas id="bevy-canvas"></canvas>
     <div id="loading">
       <p>Loading fireworks…</p>
+      <div id="progress-wrap" aria-hidden="true">
+        <div id="progress-bar"></div>
+      </div>
       <p id="hint">
-        First load may take a moment while the WebAssembly bundle downloads.
+        First load downloads the WebAssembly bundle. Sound starts after the
+        first click, tap, or key press.
       </p>
     </div>
     <script type="module">
       import init from "./fireworks.js";
 
-      init({ module_or_path: new URL("./fireworks_bg.wasm", import.meta.url) })
+      const hint = document.getElementById("hint");
+      const bar = document.getElementById("progress-bar");
+
+      function setProgress(fraction) {
+        if (!bar) return;
+        if (fraction == null) {
+          bar.style.width = "100%";
+          return;
+        }
+        bar.style.width = `${Math.max(0, Math.min(1, fraction)) * 100}%`;
+      }
+
+      async function fetchWasm(url) {
+        const response = await fetch(url);
+        if (!response.ok) {
+          throw new Error(`Failed to download fireworks (${response.status})`);
+        }
+        const total = Number(response.headers.get("content-length")) || 0;
+        if (!response.body || !total) {
+          setProgress(null);
+          return response;
+        }
+        const reader = response.body.getReader();
+        const chunks = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.length;
+          setProgress(received / total);
+          if (hint) {
+            hint.textContent = `Downloading ${(received / (1024 * 1024)).toFixed(1)} / ${(total / (1024 * 1024)).toFixed(1)} MB`;
+          }
+        }
+        const bytes = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.length;
+        }
+        return new Response(bytes, {
+          headers: { "Content-Type": "application/wasm" },
+        });
+      }
+
+      const wasmUrl = new URL("./fireworks_bg.wasm", import.meta.url);
+      fetchWasm(wasmUrl)
+        .then((module_or_path) => {
+          if (hint) hint.textContent = "Starting the night sky…";
+          setProgress(1);
+          return init({ module_or_path });
+        })
         .then(() => {
           document.getElementById("loading")?.classList.add("hidden");
         })
         .catch((err) => {
           console.error(err);
-          const hint = document.getElementById("hint");
-          if (hint) {
-            hint.textContent = String(err);
-          }
+          if (hint) hint.textContent = String(err);
         });
     </script>
   </body>

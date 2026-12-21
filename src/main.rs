@@ -12,16 +12,19 @@
 //!   at the top.
 //! - Colors follow real pyrotechnic emitters (strontium red, barium green,
 //!   copper blue, sodium gold...) and evolve white-hot -> color -> ember.
-//! - HDR rendering + bloom provides the glow; particles use a soft radial
-//!   texture so there are no hard sprite edges.
+//! - Native HDR rendering + bloom provides the glow; particles use a soft
+//!   radial texture so there are no hard sprite edges. The WASM build
+//!   keeps bloom off because Bevy 0.19 bloom is not WebGL2-safe.
 //! - Physics: gravity, per-star aerodynamic drag, and a slowly wandering wind.
 //! - Sound: mortar thump, a break boom delayed by distance, crackle on bees
 //!   and strobes, and a sustained hiss while a mine sprays.
 //! - Smoke: each break leaves a drifting cloud that later bursts relight.
 
 mod audio;
+mod view;
 
 use audio::{AudioUnlock, BreakSound, SoundCue, SoundMuted};
+use view::{viewport_to_design, DESIGN_CAMERA_Y, DESIGN_HEIGHT, DESIGN_WIDTH};
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -53,9 +56,6 @@ use std::time::Duration;
 
 const GRAVITY: f32 = -240.0;
 const GROUND_Y: f32 = -370.0;
-const DESIGN_WIDTH: f32 = 1280.0;
-const DESIGN_HEIGHT: f32 = 800.0;
-const DESIGN_CAMERA_Y: f32 = -400.0;
 const MINE_DURATION: f32 = 5.0;
 /// Sodium/charcoal yellow driven hard into HDR so the spray blooms.
 const MINE_YELLOW: Vec3 = Vec3::new(1.0, 0.94, 0.10);
@@ -428,11 +428,13 @@ struct FrameSaved;
 struct FrameCaptureJob {
     dir: PathBuf,
     sim_frame: u32,
+    skip_frames: u32,
     end_frame: u32,
     step: u32,
     index: u32,
     waiting: bool,
     finished: bool,
+    opened: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -450,17 +452,23 @@ fn configure_frame_capture(app: &mut App, dir: Option<PathBuf>) {
         .and_then(|value| value.parse().ok())
         .unwrap_or(2)
         .max(1);
+    let skip_frames = std::env::var("FIREWORKS_FRAME_SKIP")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
 
     std::fs::create_dir_all(&dir).expect("FIREWORKS_FRAME_DIR must be creatable");
 
     app.insert_resource(FrameCaptureJob {
         dir,
         sim_frame: 0,
+        skip_frames,
         end_frame,
         step,
         index: 0,
         waiting: false,
         finished: false,
+        opened: false,
     })
     .add_message::<FrameSaved>()
     .add_systems(Update, (capture_frame_sequence, finish_frame_capture).chain());
@@ -470,17 +478,42 @@ fn configure_frame_capture(app: &mut App, dir: Option<PathBuf>) {
 fn configure_frame_capture(_app: &mut App, _dir: Option<PathBuf>) {}
 
 #[cfg(not(target_arch = "wasm32"))]
-fn capture_frame_sequence(mut commands: Commands, mut job: ResMut<FrameCaptureJob>) {
+fn capture_frame_sequence(
+    mut commands: Commands,
+    mut job: ResMut<FrameCaptureJob>,
+    tex: Res<ParticleTexture>,
+    scene: Option<Res<SceneRoot>>,
+    mut budget: ResMut<ParticleBudget>,
+) {
     if job.finished || job.waiting {
         return;
     }
 
+    if !job.opened {
+        job.opened = true;
+        // Open on a salvo so the README GIF does not start on empty sky.
+        // Named scene captures keep their own pose.
+        if scene_env().is_none() {
+            let mut rng = thread_rng();
+            launch_finale(
+                &mut commands,
+                scene.as_deref(),
+                &tex.0,
+                &mut rng,
+                &mut budget,
+            );
+        }
+    }
+
     job.sim_frame += 1;
-    if job.sim_frame > job.end_frame {
+    if job.sim_frame <= job.skip_frames {
+        return;
+    }
+    if job.sim_frame > job.skip_frames + job.end_frame {
         job.finished = true;
         return;
     }
-    if job.sim_frame % job.step != 0 {
+    if (job.sim_frame - job.skip_frames) % job.step != 0 {
         return;
     }
 
@@ -1561,28 +1594,6 @@ fn launch_finale(
         let apex = rng.gen_range(110.0..490.0);
         launch_shell(commands, scene, tex, rng, budget, x, apex);
     }
-}
-
-/// World size of the AutoMin(1280×800) view for a viewport of `viewport_size`.
-fn design_view_size(viewport_size: Vec2) -> Vec2 {
-    let width = viewport_size.x.max(1.0);
-    let height = viewport_size.y.max(1.0);
-    if width * DESIGN_HEIGHT > DESIGN_WIDTH * height {
-        Vec2::new(width * DESIGN_HEIGHT / height, DESIGN_HEIGHT)
-    } else {
-        Vec2::new(DESIGN_WIDTH, height * DESIGN_WIDTH / width)
-    }
-}
-
-/// Convert a screen tap (top-left origin, Y down) into design-space world
-/// coordinates. The camera is bottom-anchored at `(0, DESIGN_CAMERA_Y)`, so
-/// this must flip Y — using the raw viewport Y as a world height makes
-/// higher taps burst lower.
-fn viewport_to_design(viewport: Vec2, viewport_size: Vec2) -> Vec2 {
-    let view = design_view_size(viewport_size);
-    let nx = (viewport.x / viewport_size.x.max(1.0)).clamp(0.0, 1.0);
-    let ny = 1.0 - (viewport.y / viewport_size.y.max(1.0)).clamp(0.0, 1.0);
-    Vec2::new((nx - 0.5) * view.x, DESIGN_CAMERA_Y + ny * view.y)
 }
 
 /// Initial speed and time-to-apex so a particle with exponential drag
@@ -3653,5 +3664,28 @@ fn twinkle_stars(time: Res<Time>, mut stars: Query<(&Star, &mut Sprite)>) {
     for (star, mut sprite) in &mut stars {
         let b = star.base * (0.75 + 0.25 * (t * star.speed + star.phase).sin());
         sprite.color = Color::linear_rgba(b, b, b * 1.1, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apex_solver_climbs_higher_when_asked() {
+        let (low_v, low_t) = speed_for_apex(GROUND_Y, 80.0, SHELL_DRAG, 1.0);
+        let (high_v, high_t) = speed_for_apex(GROUND_Y, 360.0, SHELL_DRAG, 1.0);
+        assert!(high_v > low_v);
+        assert!(high_t > low_t);
+        assert!(low_t > 0.0);
+    }
+
+    #[test]
+    fn ridge_height_interpolates_between_columns() {
+        let columns = [Vec2::new(0.0, 10.0), Vec2::new(10.0, 30.0)];
+        assert!((ridge_y_at(&columns, 0.0) - 10.0).abs() < 0.001);
+        assert!((ridge_y_at(&columns, 5.0) - 20.0).abs() < 0.001);
+        assert!((ridge_y_at(&columns, 10.0) - 30.0).abs() < 0.001);
+        assert!((ridge_y_at(&[], 0.0) - (GROUND_Y + 16.0)).abs() < 0.001);
     }
 }

@@ -49,21 +49,27 @@ Build a WebAssembly bundle for embedding in a webpage:
 ```
 
 Requires [wasm-bindgen](https://rustwasm.github.io/wasm-bindgen/) and
-[Binaryen](https://github.com/WebAssembly/binaryen) (`wasm-opt`):
+[Binaryen](https://github.com/WebAssembly/binaryen) (`wasm-opt`). `brotli` is
+optional and writes a smaller transfer copy when present:
 
 ```bash
 cargo install wasm-bindgen-cli
 rustup target add wasm32-unknown-unknown   # one-time
-pacman -S binaryen                         # Arch/CachyOS; or your OS package
+pacman -S binaryen brotli                  # Arch/CachyOS; or your OS package
 ```
 
 The script builds with a size-tuned `wasm-release` profile (LTO, `opt-level = z`,
 `panic = abort`) and runs `wasm-opt -Oz` with debug/producer stripping. The
-result is typically ~9MB WASM (down from ~32MB unoptimized). Serve with gzip or
-brotli on your web server to shrink the transfer further.
+current bundle is about 18 MiB WASM after `wasm-opt`, 5.8 MiB with gzip, and
+4.1 MiB with brotli. Serve the compressed files from your web server so the
+browser downloads the smaller transfer.
 
-Output lands in `dist/` (`index.html`, `fireworks.js`, `fireworks_bg.wasm`).
-Serve locally to try it:
+The loading page fetches the WASM with a progress bar, then starts Bevy.
+Bloom and HDR stay on the native build; the web build uses LDR so it can run
+on WebGL2.
+
+Output lands in `dist/` (`index.html`, `fireworks.js`, `fireworks_bg.wasm`,
+plus the gzip/brotli copies). Serve locally to try it:
 
 ```bash
 cd dist && python -m http.server 8080
@@ -161,6 +167,7 @@ zipping.
 | Input | Action |
 |-------|--------|
 | Left click / tap | Launch a shell at that point, or a mine if you hit the ground |
+| Two-finger tap | Finale salvo (8 shells at once) |
 | Space | Finale salvo (8 shells at once) |
 | A | Toggle automatic launching (on by default) |
 | M | Mute / unmute sound |
@@ -194,8 +201,9 @@ horizon rather than stretching the composition.
 - **Sound** – a mortar thump on launch, a break boom delayed by distance, crackle
   on bees and strobes, and a sustained hiss while a mine sprays. Press **M** to mute.
 - **Smoke** – each break leaves a drifting cloud that later bursts relight.
-- **HDR + bloom** – particles render at HDR intensities through a soft radial
-  texture and a bloom pass, so bright stars genuinely glow.
+- **HDR + bloom** – on the native build, particles render at HDR intensities
+  through a soft radial texture and a bloom pass, so bright stars genuinely
+  glow. The web build keeps bloom off for WebGL2.
 - **Night sky** – twinkling stars, a cratered moon, occasional faint satellite
   passes, and a soft horizon glow.
 - **Landscape** – layered mountain silhouettes with moonlit snow, plus
@@ -209,9 +217,12 @@ horizon rather than stretching the composition.
 ./scripts/capture_screenshots.sh
 ```
 
-Requires [ffmpeg](https://ffmpeg.org/). The script records auto-launch gameplay via
-`FIREWORKS_FRAME_DIR`, then assembles a 1280×800 GIF at 24 fps. Named scene
-presets (`FIREWORKS_SCENE=night|burst|finale`) remain available for stills.
+Requires [ffmpeg](https://ffmpeg.org/). [gifski](https://gif.ski/) is optional
+and produces a smaller, cleaner GIF when installed (`cargo install gifski`).
+The script opens on a finale, skips a short warmup, records auto-launch
+gameplay via `FIREWORKS_FRAME_DIR`, then assembles a 1280×800 GIF at 16 fps.
+Named scene presets (`FIREWORKS_SCENE=night|burst|finale`) remain available
+for stills.
 
 ## License
 

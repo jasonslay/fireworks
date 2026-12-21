@@ -61,12 +61,35 @@
       #loading.hidden {
         display: none;
       }
+
+      #progress-wrap {
+        width: min(18rem, 70vw);
+        height: 0.4rem;
+        border-radius: 999px;
+        background: #1a2233;
+        overflow: hidden;
+      }
+
+      #progress-bar {
+        width: 35%;
+        height: 100%;
+        background: #d8c48a;
+        animation: load-pulse 1.2s ease-in-out infinite;
+      }
+
+      @keyframes load-pulse {
+        0% { transform: translateX(-40%); }
+        100% { transform: translateX(220%); }
+      }
     </style>
   </head>
   <body>
     <canvas id="bevy-canvas"></canvas>
     <div id="loading">
       <p>Loading fireworks…</p>
+      <div id="progress-wrap" aria-hidden="true">
+        <div id="progress-bar"></div>
+      </div>
       <p style="opacity: 0.6; font-size: 0.9rem">
         First load may take a moment while the WebAssembly bundle downloads.
       </p>
