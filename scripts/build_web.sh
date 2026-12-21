@@ -51,6 +51,11 @@ wasm-opt \
 AFTER=$(stat -c%s "$OUT/fireworks_bg.wasm")
 SAVED=$((BEFORE - AFTER))
 
+gzip -9 -c "$OUT/fireworks_bg.wasm" > "$OUT/fireworks_bg.wasm.gz"
+if command -v brotli >/dev/null; then
+  brotli -f -q 11 -o "$OUT/fireworks_bg.wasm.br" "$OUT/fireworks_bg.wasm"
+fi
+
 cp "$ROOT/web/index.html" "$OUT/index.html"
 
 # Filenames are stable (`fireworks.js`, `fireworks_bg.wasm`), so stamp a
@@ -86,5 +91,9 @@ human() { numfmt --to=iec-i --suffix=B "$1" 2>/dev/null || echo "$1 bytes"; }
 echo ""
 echo "Web bundle ready in dist/"
 echo "  wasm: $(human "$AFTER") (wasm-opt saved $(human "$SAVED"))"
+echo "  gzip: $(human "$(stat -c%s "$OUT/fireworks_bg.wasm.gz")")"
+if [[ -f "$OUT/fireworks_bg.wasm.br" ]]; then
+  echo "  brotli: $(human "$(stat -c%s "$OUT/fireworks_bg.wasm.br")")"
+fi
 echo "  cd dist && python -m http.server 8080"
 echo "  Then open http://127.0.0.1:8080"
